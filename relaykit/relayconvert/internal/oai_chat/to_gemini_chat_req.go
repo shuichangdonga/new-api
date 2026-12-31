@@ -268,6 +268,10 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 			}
 		}
 
+		message, err := message.WithGeminiMedia()
+		if err != nil {
+			return nil, err
+		}
 		openaiContent := message.ParseContent()
 		for _, part := range openaiContent {
 			if part.Type == dto.ContentTypeText {
@@ -324,6 +328,12 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 						Text: part.Text,
 					})
 				}
+			} else if part.Type == dto.ContentTypeFile || part.Type == dto.ContentTypeVideoUrl {
+				filePart, err := sharedgemini.BuildGeminiMediaPart(c, part)
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, filePart)
 			} else {
 				source := part.ToFileSource()
 				if source == nil {

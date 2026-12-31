@@ -489,24 +489,39 @@ func captureGeminiRequest(t *testing.T, endpoint, input string, channelPass bool
 	t.Cleanup(upstream.Close)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	t.Cleanup(func() { common.CleanupBodyStorage(c) })
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/"+endpoint, strings.NewReader(input))
-	c.Request.Header.Set("Content-Type", "application/json")
+	var format types.RelayFormat = types.RelayFormatGemini
+	path, mode := "/v1beta/models/"+endpoint, relayconstant.RelayModeGemini
 	model, _, _ := strings.Cut(endpoint, ":")
+	if endpoint == "/v1/chat/completions" {
+		path, format, mode = endpoint, types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions
+		model = ojson.Get(input, "model").Str
+	}
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(input))
+	c.Request.Header.Set("Content-Type", "application/json")
 	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeGemini)
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: channelPass})
-	req, err := helper.GetAndValidateRequest(c, types.RelayFormatGemini)
+	req, err := helper.GetAndValidateRequest(c, format)
 	require.NoError(t, err)
 	req.SetModelName(model)
 	info := &relaycommon.RelayInfo{
-		Request: req, OriginModelName: model, RelayFormat: types.RelayFormatGemini,
-		RelayMode: relayconstant.RelayModeGemini, RequestURLPath: c.Request.URL.Path,
+		Request: req, OriginModelName: model, RelayFormat: format,
+		RelayMode: mode, RequestURLPath: c.Request.URL.Path,
+	}
+	if format == types.RelayFormatOpenAI {
+		meta, err := requestTokenMeta(c, info)
+		require.NoError(t, err)
+		tokens, err := service.CountRequestToken(c, meta, info)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, tokens, 8192)
 	}
 	before, err := common.Marshal(req)
 	require.NoError(t, err)
 	var apiErr *types.NewAPIError
-	if _, ok := req.(*dto.GeminiChatRequest); ok {
+	if format == types.RelayFormatOpenAI {
+		apiErr = TextHelper(c, info)
+	} else if _, ok := req.(*dto.GeminiChatRequest); ok {
 		apiErr = GeminiHelper(c, info)
 	} else {
 		apiErr = GeminiEmbeddingHandler(c, info)
@@ -741,4 +756,93 @@ func TestBase64MediaVariantsAndClientErrorClassification(t *testing.T) {
 		assert.Equal(t, types.ErrorCodeConvertRequestFailed, convErr.GetErrorCode())
 		assert.True(t, types.IsSkipRetryError(convErr))
 	})
+}
+
+func TestGeminiChatVideoForwarding(t *testing.T) {
+	oldMedia, oldNonStream := constant.GetMediaToken, constant.GetMediaTokenNotStream
+	constant.GetMediaToken, constant.GetMediaTokenNotStream = true, true
+	t.Cleanup(func() { constant.GetMediaToken, constant.GetMediaTokenNotStream = oldMedia, oldNonStream })
+	service.InitHttpClient()
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	const input = `{"model":"gemini-3-flash-preview","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"gs://bucket/clip.mp4","detail":"low","video_metadata":{"start_offset":"30s","end_offset":"35s","fps":4}}},{"type":"text","text":"Describe"}]}]}`
+	body, _ := captureGeminiRequest(t, "/v1/chat/completions", input, false)
+	require.NotEmpty(t, body)
+	assert.JSONEq(t, `{"fileData":{"fileUri":"gs://bucket/clip.mp4","mimeType":"video/mp4"},"videoMetadata":{"startOffset":"30s","endOffset":"35s","fps":4},"mediaResolution":{"level":"MEDIA_RESOLUTION_LOW"}}`, ojson.GetBytes(body, "contents.0.parts.0").Raw)
+	for _, uri := range []string{"https://cdn.example.invalid/clip.mp4", "https://generativelanguage.googleapis.com/v1beta/files/abc"} {
+		remote := strings.Replace(input, "gs://bucket/clip.mp4", uri, 1)
+		remote = strings.Replace(remote, `"detail":"low"`, `"format":"video/mp4","detail":"low"`, 1)
+		remote = strings.Replace(remote, "gemini-3-flash-preview", "gemini-2.5-flash", 1)
+		got, _ := captureGeminiRequest(t, "/v1/chat/completions", remote, false)
+		part := ojson.GetBytes(got, "contents.0.parts.0")
+		assert.Equal(t, uri, part.Get("fileData.fileUri").Str)
+		assert.Equal(t, "MEDIA_RESOLUTION_LOW", part.Get("mediaResolution.level").Str)
+	}
+	body, apiErr := captureGeminiRequest(t, "/v1/chat/completions", strings.Replace(input, `"fps":4`, `"fps":0`, 1), false)
+	assert.Empty(t, body)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Contains(t, apiErr.Error(), "video_metadata.fps")
+}
+
+func TestChatRemoteVideoEstimateUsesSelectedProtocol(t *testing.T) {
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"alias","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"https://example.invalid/movie.mp4","format":"video/mp4"}}]}]}`, &req))
+	info := &relaycommon.RelayInfo{OriginModelName: req.Model, Request: &req, RelayFormat: types.RelayFormatOpenAI, IsStream: true}
+	for _, tc := range []struct {
+		channel int
+		mapping string
+		video   bool
+	}{
+		{constant.ChannelTypeVertexAi, `{"alias":"gemini-2.5-flash"}`, true},
+		{constant.ChannelTypeVertexAi, `{"alias":"claude-sonnet-4"}`, false},
+		{constant.ChannelTypeGemini, "", true},
+		{constant.ChannelTypeAnthropic, "", false},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+		c.Set("model_mapping", tc.mapping)
+		meta, err := requestTokenMeta(c, info)
+		require.NoError(t, err)
+		if !tc.video {
+			assert.Empty(t, meta.Files)
+			continue
+		}
+		require.Len(t, meta.Files, 1)
+		assert.Equal(t, types.FileTypeVideo, meta.Files[0].FileType)
+		assert.Nil(t, meta.Files[0].Source)
+	}
+	assert.Equal(t, "alias", req.Model)
+	assert.Nil(t, info.ChannelMeta)
+}
+
+func TestGeminiChatFileImageResolutionEstimate(t *testing.T) {
+	const model = "gemini-3-flash-preview"
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeGemini)
+	for _, tc := range []struct {
+		detail string
+		tokens int
+	}{
+		{"low", 280}, {"medium", 560}, {"high", 1120}, {"auto", 1120}, {"", 1120},
+	} {
+		file := map[string]any{"format": "image/png", "file_data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+		if tc.detail != "" {
+			file["detail"] = tc.detail
+		}
+		req := &dto.GeneralOpenAIRequest{Model: model, Messages: []dto.Message{{Role: "user", Content: []any{
+			map[string]any{"type": "file", "file": file},
+		}}}}
+		info := &relaycommon.RelayInfo{Request: req, OriginModelName: model, RelayFormat: types.RelayFormatOpenAI}
+		meta, err := requestTokenMeta(c, info)
+		require.NoError(t, err)
+		total, err := service.CountRequestToken(c, meta, info)
+		require.NoError(t, err)
+		meta.Files = nil
+		framing, err := service.CountRequestToken(c, meta, info)
+		require.NoError(t, err)
+		assert.Equal(t, tc.tokens, total-framing, "detail=%q", tc.detail)
+	}
 }

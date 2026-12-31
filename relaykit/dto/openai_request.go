@@ -182,6 +182,16 @@ func (r GeneralOpenAIRequest) MarshalJSON() ([]byte, error) {
 }
 
 func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
+	meta, _ := r.tokenCountMeta(false)
+	return meta
+}
+
+// GetGeminiTokenCountMeta counts Chat file references without fetching remote media.
+func (r *GeneralOpenAIRequest) GetGeminiTokenCountMeta() (*types.TokenCountMeta, error) {
+	return r.tokenCountMeta(true)
+}
+
+func (r *GeneralOpenAIRequest) tokenCountMeta(gemini bool) (*types.TokenCountMeta, error) {
 	var tokenCountMeta types.TokenCountMeta
 	var texts = make([]string, 0)
 	var fileMeta = make([]*types.FileMeta, 0)
@@ -231,9 +241,39 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 				tokenCountMeta.NameCount++
 				texts = append(texts, *message.Name)
 			}
+			if gemini {
+				var err error
+				message, err = message.WithGeminiMedia()
+				if err != nil {
+					return nil, err
+				}
+			}
 			arrayContent := message.ContentWithRefusal()
 			for _, m := range arrayContent {
 				source := m.ToFileSource()
+				if gemini && m.Type == ContentTypeFile {
+					file := m.GetFile()
+					if file == nil || (source == nil && !IsRemoteMediaURI(file.FileId)) {
+						continue
+					}
+					// Conversion validates detail. Keep the level if MIME detection
+					// later identifies the file as an image.
+					level, _ := file.GeminiMediaResolution()
+					meta := &types.FileMeta{Source: source, FileType: types.FileTypeFile, Detail: level}
+					mime := strings.ToLower(file.Format)
+					switch {
+					case strings.HasPrefix(mime, "video/"):
+						meta.FileType = types.FileTypeVideo
+					case strings.HasPrefix(mime, "audio/"):
+						meta.FileType = types.FileTypeAudio
+					case strings.HasPrefix(mime, "image/") && source != nil:
+						meta.FileType = types.FileTypeImage
+					case looksLikeVideoMediaPath(file.FileId):
+						meta.FileType = types.FileTypeVideo
+					}
+					fileMeta = append(fileMeta, meta)
+					continue
+				}
 				if source != nil {
 					meta := &types.FileMeta{Source: source}
 					switch m.Type {
@@ -299,7 +339,7 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	//tkm += toolTokens
 	tokenCountMeta.CombineText = strings.Join(texts, "\n")
 	tokenCountMeta.Files = fileMeta
-	return &tokenCountMeta
+	return &tokenCountMeta, nil
 }
 
 func (r *GeneralOpenAIRequest) IsStream(c *http.Request) bool {
@@ -744,13 +784,158 @@ type MessageInputAudio struct {
 }
 
 type MessageFile struct {
-	FileName string `json:"filename,omitempty"`
-	FileData string `json:"file_data,omitempty"`
-	FileId   string `json:"file_id,omitempty"`
+	FileName      string          `json:"filename,omitempty"`
+	FileData      string          `json:"file_data,omitempty"`
+	FileId        string          `json:"file_id,omitempty"`
+	Format        string          `json:"format,omitempty"`
+	Detail        string          `json:"detail,omitempty"`
+	VideoMetadata json.RawMessage `json:"video_metadata,omitempty"`
+}
+
+// GeminiMediaResolution maps Chat detail to a Gemini level. Empty and auto
+// leave the level unset. The boolean reports whether the detail is supported.
+func (f MessageFile) GeminiMediaResolution() (string, bool) {
+	switch detail := strings.ToLower(strings.TrimSpace(f.Detail)); detail {
+	case "", "auto":
+		return "", true
+	case "low", "medium", "high":
+		return "MEDIA_RESOLUTION_" + strings.ToUpper(detail), true
+	default:
+		return "", false
+	}
+}
+
+// WithGeminiMedia keeps Gemini file extensions out of the shared Chat parser.
+// Work on a copy so a retry through another channel sees the original message.
+func (m Message) WithGeminiMedia() (Message, error) {
+	items, ok := m.Content.([]any)
+	if !ok {
+		return m, nil
+	}
+	var view []any
+	for i, item := range items {
+		part, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind, _ := part["type"].(string)
+		if kind != ContentTypeFile && kind != ContentTypeVideoUrl {
+			continue
+		}
+		if _, wrong := part["videoMetadata"]; wrong {
+			return m, fmt.Errorf("%w: use video_metadata instead of videoMetadata", types.ErrInvalidMediaInput)
+		}
+		if view == nil {
+			view = slices.Clone(items)
+		}
+		if kind == ContentTypeFile {
+			file, _ := part["file"].(map[string]any)
+			if _, wrong := part["video_metadata"]; wrong {
+				return m, fmt.Errorf("%w: put video_metadata inside file", types.ErrInvalidMediaInput)
+			}
+			if _, wrong := file["videoMetadata"]; wrong {
+				return m, fmt.Errorf("%w: use file.video_metadata instead of file.videoMetadata", types.ErrInvalidMediaInput)
+			}
+			parsed := ParseMessageFileMap(file)
+			if parsed != nil && IsRemoteMediaURI(parsed.FileData) {
+				// Keep the shared Chat parser's filename requirement and file_id
+				// precedence for legacy URL-valued file_data.
+				if id, _ := file["file_id"].(string); strings.TrimSpace(id) != "" {
+					parsed.FileData = ""
+				} else if _, named := file["filename"].(string); !named {
+					continue
+				}
+			}
+			view[i] = MediaContent{Type: kind, File: parsed}
+		} else {
+			address, _ := part["video_url"].(string)
+			view[i] = MediaContent{Type: kind, VideoUrl: &MessageVideoUrl{
+				Url:           address,
+				Detail:        kitutil.Interface2String(part["detail"]),
+				VideoMetadata: videoMetadataJSON(part["video_metadata"]),
+			}}
+		}
+	}
+	if view != nil {
+		m.Content = view
+		m.parsedContent = nil
+	}
+	return m, nil
+}
+
+// ParseMessageFileMap builds a MessageFile from a Chat content "file" object.
+// Returns nil when both file_id and file_data are empty.
+func ParseMessageFileMap(fileData map[string]any) *MessageFile {
+	if fileData == nil {
+		return nil
+	}
+	out := &MessageFile{
+		FileName: firstNonEmptyString(
+			kitutil.Interface2String(fileData["filename"]),
+			kitutil.Interface2String(fileData["file_name"]),
+		),
+		FileData: kitutil.Interface2String(fileData["file_data"]),
+		FileId:   kitutil.Interface2String(fileData["file_id"]),
+		Format: firstNonEmptyString(
+			kitutil.Interface2String(fileData["format"]),
+			kitutil.Interface2String(fileData["mime_type"]),
+			kitutil.Interface2String(fileData["content_type"]),
+		),
+		Detail: kitutil.Interface2String(fileData["detail"]),
+	}
+	out.VideoMetadata = videoMetadataJSON(fileData["video_metadata"])
+	if out.FileId == "" && out.FileData == "" {
+		return nil
+	}
+	return out
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// IsRemoteMediaURI reports whether s is an http(s) or gs:// media address
+// (LiteLLM-style file_id extension), not an OpenAI Files API id.
+func IsRemoteMediaURI(s string) bool {
+	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, "https://") ||
+		strings.HasPrefix(s, "http://") ||
+		strings.HasPrefix(s, "gs://")
+}
+
+func looksLikeVideoMediaPath(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	for _, ext := range []string{".mp4", ".mov", ".mpeg", ".mpg", ".avi", ".wmv", ".flv", ".webm"} {
+		if strings.Contains(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func videoMetadataJSON(raw any) json.RawMessage {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case json.RawMessage:
+		return v
+	case []byte:
+		return v
+	default:
+		encoded, _ := kitutil.Marshal(v)
+		return encoded
+	}
 }
 
 type MessageVideoUrl struct {
-	Url string `json:"url"`
+	Url           string          `json:"url"`
+	Detail        string          `json:"detail,omitempty"`
+	VideoMetadata json.RawMessage `json:"video_metadata,omitempty"`
 }
 
 const (
